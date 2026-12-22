@@ -1,7 +1,7 @@
 # MCP gateway
 
 The gateway sits between any MCP client and a stdio MCP server. Every `tools/call` is
-checked by the engine; every other message passes through byte for byte, so it works with
+checked by the engine; every other request passes through unchanged, so it works with
 whatever protocol version the two ends negotiate. No extra is needed.
 
 ```bash
@@ -24,6 +24,13 @@ and tries to email it through the gateway, and the server never receives the ema
 
 Fail-closed on input it cannot read: a client line that is not one JSON object with unique
 keys, or a batch containing a `tools/call`, gets an error instead of being forwarded.
+
+From the server, an unreadable line, or a response whose id is not exactly that of an
+outstanding request, is dropped with a note on stderr. Clients are more lenient (`"1"` is
+accepted for `1`), so such a response could otherwise reach the model unrecorded.
+
+`resources/read` and `prompts/get` are not checked, but their results add `untrusted` taint.
+They are not delimited, and a resource holding confidential data is not labelled as such.
 
 One gateway process serves one client connection and holds one session.
 
@@ -55,6 +62,6 @@ agentshield gateway --policy policy.yaml --lock mcp.lock.json -- python my_serve
 | Option | Meaning |
 |---|---|
 | `--policy` | Built-in name or YAML file. Required. |
-| `--audit FILE` | Append decisions to a JSONL [audit log](audit-log.md). |
+| `--audit FILE` | Append decisions to a JSONL [audit log](audit-log.md). One file per gateway. |
 | `--audit-key PEM` | Sign audit checkpoints with this Ed25519 key (`[audit]` extra). |
 | `--lock FILE` | Pin tool definitions in this lockfile. |

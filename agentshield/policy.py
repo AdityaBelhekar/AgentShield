@@ -34,7 +34,7 @@ import copy
 import hashlib
 import json
 import re
-from collections.abc import Hashable, Mapping
+from collections.abc import Collection, Hashable, Mapping
 from pathlib import Path
 from typing import Any, Literal
 
@@ -111,6 +111,18 @@ class ToolRule(_Model):
     labels: frozenset[Label] = frozenset()
     deny: bool = False
     args: dict[str, ArgRule] = {}
+
+    def check_parameters(self, tool: str, parameters: Collection[str]) -> None:
+        """Raise ``PolicyError`` if an argument rule names a parameter ``tool`` lacks.
+
+        Such a rule would never match, so the argument it was written for goes unchecked.
+        """
+        unknown = sorted(set(self.args) - set(parameters))
+        if unknown:
+            raise PolicyError(
+                f"tools.{tool}.args: {tool!r} has no parameter {', '.join(map(repr, unknown))} "
+                f"(it takes {', '.join(map(repr, sorted(parameters))) or 'none'})"
+            )
 
 
 class FlowCondition(_Model):

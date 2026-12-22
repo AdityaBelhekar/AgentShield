@@ -19,7 +19,10 @@ redacted arguments, verdict, rule and reason. Credential-shaped values are redac
   fields. Editing, deleting or reordering a record breaks verification.
 - **Signed checkpoints** (`[audit]` extra). Every N records an Ed25519 signature covers the
   chain head, so a deleted-and-rehashed chain is detectable without the private key.
-- **Resume.** Reopening the file continues the same chain from its tail.
+- **Resume.** Reopening the file continues the same chain from its tail, after a crash too:
+  the first record is signed at once, so a signed log always has a checkpoint.
+- **One writer.** The log holds `<file>.lock` while open. A second process, or a second
+  `AuditLog`, opening the same file gets an `AuditError`; give each process its own file.
 - **Fail-closed.** If a decision cannot be written, the call is denied; an approval that
   cannot be written is not granted.
 - **Approvals.** The outcome of every `ask` is a second record with rule `approval`.
@@ -37,12 +40,14 @@ agentshield audit verify audit.jsonl          # exit 0 if valid
 agentshield audit verify audit.jsonl --json
 ```
 
-Verification needs only the public key in the file's header. Two limits follow:
+Verification needs only the public key in the file's header. Three limits follow:
 
 - **The unsigned tail.** Records after the last checkpoint are chained but not signed, so
   they can be cut off the end without breaking verification. `shield.close()` signs a final
   checkpoint; after a crash, `audit verify` reports how many records are in the unsigned
   tail. A smaller `checkpoint_every` keeps it short.
+- **Earlier checkpoints.** A log cut back to any earlier checkpoint verifies, with no unsigned
+  tail to report. Compare the record count with one kept elsewhere to notice.
 - **The header key.** Someone who can rewrite the whole file can replace the key and
   re-sign a forged chain. Anchor the public key outside the file when that matters.
 

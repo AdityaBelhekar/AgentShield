@@ -16,7 +16,7 @@ shield = Shield.from_policy(
     {
         "extends": "strict",
         "tools": {
-            "search": {"labels": ["untrusted"]},
+            "search": {"labels": ["untrusted", "external"]},
             "send_email": {"labels": ["external"]},
         },
     }
@@ -31,6 +31,8 @@ with shield.session(user="alice", task="triage"):
 - `invoke`, `stream`, `ainvoke` and `astream` are all covered.
 - A denied call raises `PolicyViolationError` before the tool runs; `ask` goes to your
   approval handler or raises `ApprovalRequired`.
+- An argument rule that names a parameter the tool does not have raises `PolicyError` on the
+  tool's first call.
 - Results from `untrusted` tools come back to the model delimited.
 - Declare every tool the agent can call. With `unlabelled_tools: deny`, an undeclared tool is
   blocked rather than silently allowed.

@@ -186,8 +186,3 @@ def test_an_unwritable_lockfile_hides_the_tools_instead_of_hanging(
         b'{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"t"}}\n'
     )
     assert denial is not None and json.loads(denial)["result"]["isError"] is True
-
-
-def test_a_server_response_with_an_odd_id_is_passed_through() -> None:
-    line = b'{"jsonrpc":"2.0","id":[1],"result":{}}\n'
-    assert _gateway().from_server(line) == line

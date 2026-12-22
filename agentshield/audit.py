@@ -17,12 +17,17 @@ header, so ``agentshield audit verify <file>`` works anywhere::
     ...
     audit.close()
 
+One log has one writer: opening a file that another process, or another ``AuditLog``, has
+open raises ``AuditError``.
+
 Honest limitations. Records after the last checkpoint are chained but not yet signed, so
-they can be cut off the end without breaking verification; ``close()`` signs a final
+they can be edited or cut off without breaking verification; ``close()`` signs a final
 checkpoint, ``verify_audit`` reports the unsigned tail, and a smaller ``checkpoint_every``
-shortens it. The header carries the public key, so someone who can rewrite the whole
-file can replace both key and signatures. Anchor the header's public key somewhere outside
-the file if that threat matters; external anchoring is deliberately out of scope for V2.
+shortens it. A log cut back to any earlier checkpoint also verifies, with no unsigned tail:
+compare the record count with one kept elsewhere to notice. The header carries the public
+key, so someone who can rewrite the whole file can replace both key and signatures. Anchor
+the header's public key somewhere outside the file if that threat matters; external
+anchoring is deliberately out of scope for V2.
 """
 
 from __future__ import annotations
@@ -30,12 +35,14 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import os
+import sys
 import threading
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, TextIO
+from typing import IO, Any, TextIO
 
 from agentshield.exceptions import AuditError
 from agentshield.secrets import redact
@@ -128,6 +135,32 @@ def _line(record: Mapping[str, Any]) -> str:
     return json.dumps(record, sort_keys=True, separators=(",", ":"), ensure_ascii=True, default=str)
 
 
+def _lock_for_writing(path: Path) -> IO[bytes]:
+    """Hold ``<path>.lock`` until closed or the process ends, or raise ``AuditError``.
+
+    Two writers would each continue the chain from their own copy of its head and break it.
+    The lock is on a side file because a Windows lock would also stop readers.
+    """
+    handle = path.with_name(path.name + ".lock").open("a+b")
+    try:
+        if sys.platform == "win32":
+            import msvcrt
+
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError as exc:
+        handle.close()
+        raise AuditError(
+            f"{path} cannot be locked: another AuditLog has it open ({exc}). "
+            "Give each process its own file"
+        ) from None
+    return handle
+
+
 # --- the log ----------------------------------------------------------------------------
 
 
@@ -152,8 +185,14 @@ class AuditLog:
         self._signed = key is not None
         self._checkpoint_every = checkpoint_every
         self._lock = threading.RLock()
-        self._load()
-        self._fh = self.path.open("a", encoding="utf-8", newline="\n")
+        self._pid = os.getpid()
+        self._lock_file = _lock_for_writing(self.path)
+        try:
+            self._load()
+            self._fh = self.path.open("a", encoding="utf-8", newline="\n")
+        except BaseException:
+            self._lock_file.close()
+            raise
 
     @property
     def signed(self) -> bool:
@@ -176,6 +215,8 @@ class AuditLog:
         with self._lock:
             if self._fh is None:
                 raise AuditError("the audit log is closed")
+            if os.getpid() != self._pid:
+                raise AuditError("the audit log was opened before a fork; open one per process")
             record: dict[str, Any] = {
                 "type": "record",
                 "seq": self._sequence,
@@ -196,7 +237,11 @@ class AuditLog:
             self._sequence += 1
             self._last_hash = str(record["hash"])
             self._since_checkpoint += 1
-            if self._signed and self._since_checkpoint >= self._checkpoint_every:
+            # The first record is signed at once, so a crash never leaves a signed log with
+            # no signature in it: that is also what stripping the checkpoints looks like.
+            if self._signed and (
+                record["seq"] == 0 or self._since_checkpoint >= self._checkpoint_every
+            ):
                 self._checkpoint()
 
     def close(self) -> None:
@@ -210,6 +255,7 @@ class AuditLog:
             finally:
                 self._fh.close()
                 self._fh = None
+                self._lock_file.close()
 
     def __enter__(self) -> AuditLog:
         return self
@@ -308,7 +354,8 @@ class AuditLog:
         report = verify_audit(self.path)
         if not report.valid:
             raise AuditError(
-                f"{self.path} is not a valid audit chain:\n  " + "\n  ".join(report.errors)
+                f"{self.path} is not a valid audit chain; keep it for review and log to a "
+                "new file:\n  " + "\n  ".join(report.errors)
             )
 
     def _write_header(self) -> None:
@@ -439,7 +486,8 @@ def verify_audit(path: str | Path) -> AuditReport:
         else:
             errors.append(f"line {line_no}: unknown record type {kind!r}")
 
-    if signed and records and checkpoints == 0:
+    # One record may lack its checkpoint: a crash can fall between the two writes.
+    if signed and records > 1 and checkpoints == 0:
         errors.append("the signed log has no checkpoints")
 
     return AuditReport(

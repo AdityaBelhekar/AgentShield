@@ -14,6 +14,8 @@ from __future__ import annotations
 import secrets
 from collections.abc import Mapping
 
+from agentshield.secrets import MAX_SCAN_DEPTH
+
 _CANARY_PREFIX = "agentshield-canary-"
 
 
@@ -43,16 +45,23 @@ def delimit(text: str, *, source: str) -> str:
     )
 
 
-def contains_marker(value: object, marker: str, _depth: int = 6) -> bool:
-    """Whether ``marker`` occurs anywhere in a (possibly nested) argument value."""
-    if _depth <= 0 or not marker:
+def contains_marker(value: object, marker: str, _depth: int = MAX_SCAN_DEPTH) -> bool:
+    """Whether ``marker`` occurs, in any case, in a (possibly nested) argument value.
+
+    Mapping keys count. A value nested past the limit is treated as containing it.
+    """
+    if not marker:
         return False
+    if _depth <= 0:
+        return True
+    if isinstance(value, bytes | bytearray):
+        value = bytes(value).decode("utf-8", "replace")
     if isinstance(value, str):
-        return marker in value
-    if isinstance(value, bytes):
-        return marker.encode() in value
+        return marker.lower() in value.lower()
     if isinstance(value, Mapping):
-        return any(contains_marker(item, marker, _depth - 1) for item in value.values())
+        return any(
+            contains_marker(item, marker, _depth - 1) for item in (*value.keys(), *value.values())
+        )
     if isinstance(value, (list, tuple, set, frozenset)):
         return any(contains_marker(item, marker, _depth - 1) for item in value)
-    return marker in str(value)
+    return marker.lower() in str(value).lower()

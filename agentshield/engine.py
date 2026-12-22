@@ -90,8 +90,11 @@ class EnforcementEngine:
     ) -> bool:
         """Audit the outcome of an ``ask``. Returns whether the call may run.
 
-        An approval that cannot be written to the audit log is not granted.
+        Only ``True`` approves: anything else, such as the coroutine an un-awaited async
+        handler returns, is a refusal. An approval that cannot be written to the audit log
+        is not granted.
         """
+        approved = approved is True
         active = session if session is not None else current_session()
         decision = Decision(
             Verdict.ALLOW if approved else Verdict.DENY,

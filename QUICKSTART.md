@@ -30,6 +30,8 @@ prompted on the terminal instead.
 ## 2. Wrap your tools
 
 Declare every tool. An undeclared tool is denied by default.
+`web_fetch` is `external` as well as `untrusted`: a URL carries data out, so a fetch after a
+secret has been read is an exfiltration path too.
 
 ```python
 from agentshield import ApprovalRequired, Shield
@@ -37,7 +39,7 @@ from agentshield import ApprovalRequired, Shield
 POLICY = {
     "extends": "strict",
     "tools": {
-        "web_fetch": {"labels": ["untrusted"]},
+        "web_fetch": {"labels": ["untrusted", "external"]},
         "read_file": {"labels": ["confidential"]},
         "send_email": {"labels": ["external"]},
     },
@@ -86,6 +88,8 @@ def approve(call, decision):
 shield = Shield.from_policy(POLICY, approval=approve)
 ```
 
+Only `True` approves. For async tools the handler may be `async`.
+
 The handler decides this one call. It cannot change the policy or clear the session's taint.
 `terminal_approval` is the built-in prompt.
 
@@ -100,11 +104,11 @@ unlabelled_tools: deny
 
 tools:
   web_fetch:
-    labels: [untrusted]
+    labels: [untrusted, external]
   read_file:
     labels: [confidential]
     args:
-      file_path:
+      path:
         deny_glob: ["**/.env", "**/.ssh/**", "**/id_rsa"]
   send_email:
     labels: [external]
@@ -127,7 +131,8 @@ shield = Shield.from_policy("policy.yaml")
 Start with `mode: monitor` to see what the policy would block without blocking it. Switch to
 `enforce` when the decisions look right.
 
-Argument checks run first: `deny_glob`, `deny_regex` and `allow_domains` deny the call;
+Argument rules are matched by parameter name; a name the function does not have is a
+`PolicyError` when you wrap it. Argument checks run first: `deny_glob`, `deny_regex` and `allow_domains` deny the call;
 `sensitive_glob` taints the session as confidential after the call. External sink arguments
 are scanned for credential-shaped values.
 
@@ -164,7 +169,7 @@ shield = Shield.from_policy(
     {
         "extends": "strict",
         "tools": {
-            "search": {"labels": ["untrusted"]},
+            "search": {"labels": ["untrusted", "external"]},
             "send_email": {"labels": ["external"]},
         },
     }

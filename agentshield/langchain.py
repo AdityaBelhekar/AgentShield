@@ -32,6 +32,7 @@ from typing import Any
 from langchain.agents.middleware import AgentMiddleware
 from langchain.agents.middleware.types import ToolCallRequest
 from langchain_core.messages import ToolMessage
+from langchain_core.tools import BaseTool
 from langgraph.types import Command
 
 from agentshield.session import ToolCall
@@ -48,9 +49,10 @@ class ShieldMiddleware(AgentMiddleware[Any, Any, Any]):
     def __init__(self, shield: Shield) -> None:
         super().__init__()
         self.shield = shield
+        self._checked: set[tuple[str, int]] = set()
 
     def wrap_tool_call(self, request: ToolCallRequest, handler: ToolHandler) -> ToolResult:
-        call = _tool_call(request)
+        call = self._tool_call(request)
         self.shield._authorize(call)
         try:
             result = handler(request)
@@ -63,7 +65,7 @@ class ShieldMiddleware(AgentMiddleware[Any, Any, Any]):
     async def awrap_tool_call(
         self, request: ToolCallRequest, handler: AsyncToolHandler
     ) -> ToolResult:
-        call = _tool_call(request)
+        call = self._tool_call(request)
         await self.shield._authorize_async(call)
         try:
             result = await handler(request)
@@ -72,6 +74,15 @@ class ShieldMiddleware(AgentMiddleware[Any, Any, Any]):
             raise
         await self.shield._record_async(call, _content(result))
         return self._spotlight(call, result)
+
+    def _tool_call(self, request: ToolCallRequest) -> ToolCall:
+        name, tool = request.tool_call["name"], request.tool
+        rule = self.shield.policy.tools.get(name)
+        # Once per tool: building the schema is slow.
+        if rule and rule.args and tool and (name, id(tool)) not in self._checked:
+            rule.check_parameters(name, _parameters(tool))
+            self._checked.add((name, id(tool)))
+        return ToolCall(name=name, args=dict(request.tool_call.get("args") or {}))
 
     def _spotlight(self, call: ToolCall, result: ToolResult) -> ToolResult:
         if isinstance(result, ToolMessage):
@@ -85,6 +96,8 @@ def _content(result: ToolResult) -> object:
     return result.content if isinstance(result, ToolMessage) else None
 
 
-def _tool_call(request: ToolCallRequest) -> ToolCall:
-    arguments = request.tool_call.get("args") or {}
-    return ToolCall(name=request.tool_call["name"], args=dict(arguments))
+def _parameters(tool: BaseTool) -> set[str]:
+    try:
+        return set(tool.args)
+    except KeyError:  # a schema with no "properties": the tool takes no arguments
+        return set()

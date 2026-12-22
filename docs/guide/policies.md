@@ -21,7 +21,7 @@ unlabelled_tools: deny   # deny, ask or allow
 
 tools:
   web_fetch:
-    labels: [untrusted]
+    labels: [untrusted, external]   # the URL itself can carry data out
     args:
       url:
         allow_domains: [docs.example.com]
@@ -79,10 +79,17 @@ A `deny` flow or a limit wins over an `ask` flow regardless of order.
 
 | Rule | Effect |
 |---|---|
-| `deny_glob` | Deny when the argument (a path) matches. `~` and `..` are normalised first. |
+| `deny_glob` | Deny when the argument (a path) matches, in any case. `~`, `..` and the Windows spellings `.env.` and `.env::$DATA` are normalised first. |
 | `deny_regex` | Deny when the regex matches anywhere in the argument. |
-| `allow_domains` | Deny a URL whose host is not one of these or a subdomain. Bare hostnames only. |
+| `allow_domains` | Deny anything but an http(s) URL whose host is one of these or a subdomain. A URL with a backslash, whitespace or a user name is denied. Bare hostnames only. |
 | `sensitive_glob` | Never denies. A match adds `confidential` taint after the call runs. |
+
+A rule applies to every value inside a list, mapping or model, and to a parameter passed
+through `**kwargs`. A value it cannot read is denied. A rule for a parameter the tool does not
+have is an error: when the function is wrapped, on the first LangChain call, or as a denial in
+the gateway once the server has listed the tool.
+
+Paths are compared as text. Symlinks and Windows short names (`ENV~1`) are not resolved.
 
 Independently of rules, an `external` tool's arguments are scanned for credential-shaped
 values (AWS, OpenAI, Anthropic, GitHub, Slack, Stripe and Google keys, private-key headers),

@@ -27,12 +27,17 @@ _PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 )
 
 _MAX_DEPTH = 6
+MAX_SCAN_DEPTH = 32
+"""Nesting a check reads before it gives up; giving up fails the check."""
 
 
-def find_secret(value: object, _depth: int = _MAX_DEPTH) -> str | None:
-    """Return a description of the first credential-shaped value, or ``None``."""
+def find_secret(value: object, _depth: int = MAX_SCAN_DEPTH) -> str | None:
+    """Return a description of the first credential-shaped value, or ``None``.
+
+    Mapping keys are scanned too. A value nested past the limit is reported, not skipped.
+    """
     if _depth <= 0:
-        return None
+        return "data hidden by deep nesting"
     if isinstance(value, bytes | bytearray):
         value = bytes(value).decode("utf-8", "replace")
     if isinstance(value, str):
@@ -41,7 +46,7 @@ def find_secret(value: object, _depth: int = _MAX_DEPTH) -> str | None:
                 return description
         return None
     if isinstance(value, Mapping):
-        for item in value.values():
+        for item in (*value.keys(), *value.values()):
             found = find_secret(item, _depth - 1)
             if found is not None:
                 return found
@@ -74,7 +79,7 @@ def redact(value: object, _depth: int = _MAX_DEPTH) -> object:
         return value
     if isinstance(value, Mapping):
         return {
-            str(key): (
+            str(redact(str(key))): (
                 "[REDACTED]" if _SENSITIVE_KEY.search(str(key)) else redact(item, _depth - 1)
             )
             for key, item in value.items()

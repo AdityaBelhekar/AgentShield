@@ -7,12 +7,15 @@ never clears the session's taint.
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 
 from agentshield.session import Decision, ToolCall
 
-ApprovalHandler = Callable[[ToolCall, Decision], bool]
-"""Decide whether one ``ask`` call may run. Returning ``False`` denies it."""
+ApprovalHandler = Callable[[ToolCall, Decision], bool | Awaitable[bool]]
+"""Decide whether one ``ask`` call may run. Only ``True`` allows it.
+
+An ``async`` handler is awaited for async tools; a sync tool cannot use one.
+"""
 
 
 def terminal_approval(call: ToolCall, decision: Decision) -> bool:

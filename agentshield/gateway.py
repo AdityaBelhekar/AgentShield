@@ -3,7 +3,7 @@
 ``agentshield gateway --policy p.yaml -- <server command>`` starts the downstream MCP
 server and sits between it and the client on stdin/stdout. Messages are newline-delimited
 JSON-RPC, as the MCP stdio transport defines them. Everything except ``tools/call`` is
-forwarded byte for byte, so the gateway works with any protocol version the two ends
+forwarded unchanged, so the gateway works with any protocol version the two ends
 negotiate. A ``tools/call`` is checked first:
 
 - ``allow``: forwarded unchanged; the response is recorded (taint) and, for an
@@ -14,7 +14,13 @@ negotiate. A ``tools/call`` is checked first:
 
 Fail-closed on input the gateway cannot read: a client line that is not one JSON object
 with unique keys, or a batch that contains a ``tools/call``, gets an error instead of being
-forwarded, so the server cannot be handed something the engine did not check.
+forwarded, so the server cannot be handed something the engine did not check. In the other
+direction, a server line that is unreadable, or a response whose id is not exactly that of
+an outstanding request, is dropped with a note on stderr: the client might accept what the
+gateway could not record.
+
+Results of ``resources/read`` and ``prompts/get`` add ``untrusted`` taint. They are not
+delimited, and the policy cannot label them.
 
 One gateway process serves one client connection, so it holds one session.
 
@@ -42,9 +48,9 @@ import threading
 from collections.abc import Sequence
 from contextlib import suppress
 from pathlib import Path
-from typing import IO, Any
+from typing import IO, Any, TypeGuard
 
-from agentshield.exceptions import PolicyViolationError
+from agentshield.exceptions import PolicyError, PolicyViolationError
 from agentshield.session import Decision, Label, Session, ToolCall, Verdict
 from agentshield.shield import Shield
 from agentshield.spotlight import delimit
@@ -75,8 +81,9 @@ class Gateway:
         if self.lock_path is not None:
             read_lock(self.lock_path)  # fail at start, not mid-session, on a bad lockfile
         self.changed_tools: set[str] = set()
-        self._pending: dict[Any, ToolCall] = {}
-        self._listing: set[Any] = set()
+        self.unchecked_tools: dict[str, str] = {}
+        # Every request forwarded to the server and not yet answered, by id.
+        self._pending: dict[str | int, ToolCall | str] = {}
         self._lock = threading.Lock()
         self._write_lock = threading.Lock()
 
@@ -116,7 +123,7 @@ class Gateway:
             return None, None
         try:
             message = json.loads(line, object_pairs_hook=_unique_keys)
-        except ValueError as exc:
+        except (ValueError, RecursionError) as exc:
             return None, _error(
                 None, PARSE_ERROR, f"AgentShield gateway: unreadable message: {exc}"
             )
@@ -129,14 +136,16 @@ class Gateway:
                     if isinstance(item, dict) and "id" in item and "method" in item
                 ]
                 return None, _encode(replies) if replies else None
-            return line, None
+            requests = [item for item in message if isinstance(item, dict)]
+        else:
+            requests = [message] if isinstance(message, dict) else []
 
         if not _is_tool_call(message):
-            if isinstance(message, dict) and message.get("method") == "tools/list":
-                list_id = message.get("id")
-                if isinstance(list_id, str | int) and not isinstance(list_id, bool):
-                    with self._lock:
-                        self._listing.add(list_id)
+            for request in requests:
+                if "method" in request and "id" in request:
+                    refused = self._expect(request["id"], str(request["method"]))
+                    if refused is not None:
+                        return None, refused
             return line, None
 
         params = message.get("params")
@@ -146,17 +155,20 @@ class Gateway:
         if (
             not isinstance(name, str)
             or not isinstance(arguments, dict | None)
-            or not isinstance(message_id, str | int | None)
-            or isinstance(message_id, bool)
+            or ("id" in message and not _is_id(message_id))
         ):
             return None, _error(None, INVALID_REQUEST, "malformed tools/call request")
 
         call = ToolCall(name, dict(arguments or {}))
-        if name in self.changed_tools:
-            decision = Decision(
-                Verdict.DENY,
-                f"tool {name!r} changed its description since it was locked",
-                rule="mcp.tool_changed",
+        if name in self.changed_tools or name in self.unchecked_tools:
+            decision = (
+                Decision(
+                    Verdict.DENY,
+                    f"tool {name!r} changed its description since it was locked",
+                    rule="mcp.tool_changed",
+                )
+                if name in self.changed_tools
+                else Decision(Verdict.DENY, self.unchecked_tools[name], rule=f"tools.{name}.args")
             )
             digest = self.shield.policy.digest
             if self.shield.audit is not None:
@@ -186,50 +198,95 @@ class Gateway:
                 }
             )
         if "id" in message:
-            with self._lock:
-                self._pending[message_id] = call
+            refused = self._expect(message_id, call)
+            if refused is not None:
+                return None, refused
         return line, None
 
-    def from_server(self, line: bytes) -> bytes:
-        """Record a response to a checked ``tools/call``; pass everything else through."""
-        try:
-            message = json.loads(line)
-        except ValueError:
-            return line
-        if not isinstance(message, dict) or "method" in message or "id" not in message:
-            return line
-        response_id = message["id"]
-        if not isinstance(response_id, str | int) or isinstance(response_id, bool):
-            return line  # not an id the gateway issued tracking for
+    def _expect(self, request_id: Any, request: ToolCall | str) -> bytes | None:
+        """Note a request about to be forwarded, or return the error that refuses it."""
+        if not _is_id(request_id):
+            return _error(None, INVALID_REQUEST, "a request id must be a string or an integer")
         with self._lock:
-            call = self._pending.pop(response_id, None)
-            listing = response_id in self._listing
-            self._listing.discard(response_id)
-        if listing:
-            return self._check_tools(message, line)
-        if call is None:
+            if request_id in self._pending:
+                return _error(None, INVALID_REQUEST, f"request id {request_id!r} is in use")
+            self._pending[request_id] = request
+        return None
+
+    def from_server(self, line: bytes) -> bytes:
+        """Return what the client may see of one server line; ``b""`` drops it.
+
+        A response must answer a request the gateway forwarded, with exactly the id it was
+        sent under. Clients are more lenient (the MCP SDKs read ``"1"`` as ``1``), so a
+        response the gateway cannot match would be accepted without being recorded.
+        """
+        if not line.strip():
             return line
+        try:
+            message = json.loads(line, object_pairs_hook=_unique_keys)
+        except (ValueError, RecursionError):
+            return _drop("an unreadable message")
+        if isinstance(message, list):
+            kept = [item for item in message if self._server_message(item) is not None]
+            return _encode(kept) if kept else b""
+        changed = self._server_message(message)
+        if changed is None:
+            return b""
+        return _encode(message) if changed else line
+
+    def _server_message(self, message: Any) -> bool | None:
+        """Record one server message, editing it in place.
+
+        Returns whether it was edited, or ``None`` if the client must not see it.
+        """
+        if not isinstance(message, dict):
+            _drop("a message that is not an object")
+            return None
+        response = "result" in message or "error" in message
+        if "method" in message and not response:
+            return False  # the server's own request or notification
+        response_id = message.get("id")
+        if response_id is None and "error" in message and "result" not in message:
+            return False  # an error about a request the server could not read
+        with self._lock:
+            request = self._pending.pop(response_id, None) if _is_id(response_id) else None
+        if request is None or not response or "method" in message:
+            _drop(f"a response with id {response_id!r}, which matches no request")
+            return None
+
+        if request == "tools/list":
+            return self._check_tools(message)
+        if not isinstance(request, ToolCall):
+            if request in {"resources/read", "prompts/get"}:
+                # The policy has no labels for these, and the server chose the text.
+                self.session.taint.add(Label.UNTRUSTED)
+            return False
 
         result = message.get("result")
         content = result.get("content") if isinstance(result, dict) else None
-        self.shield.engine.record(call, content, session=self.session)
-        rule = self.shield.policy.tools.get(call.name)
+        self.shield.engine.record(request, content, session=self.session)
+        rule = self.shield.policy.tools.get(request.name)
         if rule is None or Label.UNTRUSTED not in rule.labels or not isinstance(content, list):
-            return line
+            return False
         for block in content:
             if isinstance(block, dict) and block.get("type") == "text":
-                block["text"] = delimit(str(block.get("text", "")), source=call.name)
-        return _encode(message)
+                block["text"] = delimit(str(block.get("text", "")), source=request.name)
+        return True
 
-    def _check_tools(self, message: dict[str, Any], line: bytes) -> bytes:
-        """Pin listed tools; drop changed ones so the model never reads their new text."""
+    def _check_tools(self, message: dict[str, Any]) -> bool:
+        """Check listed tools against the policy and the lockfile. Returns whether any went.
+
+        A changed tool is dropped, so the model never reads its new text.
+        """
         result = message.get("result")
-        if self.lock_path is None or not isinstance(result, dict):
-            return line
-        listed = result.get("tools")
-        if not isinstance(listed, list):
-            return line
+        listed = result.get("tools") if isinstance(result, dict) else None
+        if not isinstance(result, dict) or not isinstance(listed, list):
+            return False
         tools = [t for t in listed if isinstance(t, dict) and "name" in t]
+        for tool in tools:
+            self._check_parameters(tool)
+        if self.lock_path is None:
+            return False
         try:
             with self._lock:
                 lock = read_lock(self.lock_path)
@@ -243,13 +300,25 @@ class Gateway:
             # Unpinned tools must not reach the model: hide this page and say why.
             print(f"agentshield gateway: cannot update lockfile: {exc}", file=sys.stderr)
             self.changed_tools.update(str(t["name"]) for t in tools)
-        kept = [
+        result["tools"] = [
             t for t in listed if not (isinstance(t, dict) and t.get("name") in self.changed_tools)
         ]
-        if len(kept) == len(listed):
-            return line
-        result["tools"] = kept
-        return _encode(message)
+        return len(result["tools"]) != len(listed)
+
+    def _check_parameters(self, tool: dict[str, Any]) -> None:
+        """Note a tool whose argument rules name a parameter its schema does not have."""
+        name, schema = str(tool["name"]), tool.get("inputSchema")
+        rule = self.shield.policy.tools.get(name)
+        parameters = schema.get("properties") if isinstance(schema, dict) else None
+        if rule is None or not isinstance(parameters, dict):
+            return
+        try:
+            rule.check_parameters(name, parameters)
+        except PolicyError as exc:
+            print(f"agentshield gateway: {exc}", file=sys.stderr)
+            self.unchecked_tools[name] = str(exc)
+        else:
+            self.unchecked_tools.pop(name, None)
 
     def _write(self, stdout: IO[bytes], data: bytes) -> None:
         with self._write_lock:
@@ -364,6 +433,15 @@ def write_lock(path: Path, lock: dict[str, Any]) -> None:
     tmp = path.with_name(path.name + ".tmp")
     tmp.write_text(json.dumps(lock, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     os.replace(tmp, path)
+
+
+def _is_id(value: object) -> TypeGuard[str | int]:
+    return isinstance(value, str | int) and not isinstance(value, bool)
+
+
+def _drop(what: str) -> bytes:
+    print(f"agentshield gateway: dropped {what} from the server", file=sys.stderr)
+    return b""
 
 
 def _is_tool_call(message: object) -> bool:

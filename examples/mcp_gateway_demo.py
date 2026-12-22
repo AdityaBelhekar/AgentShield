@@ -23,7 +23,7 @@ POLICY = """\
 version: 2
 extends: strict
 tools:
-  fetch: {labels: [untrusted]}
+  fetch: {labels: [untrusted, external]}
   read_file: {labels: [confidential]}
   send_email: {labels: [external]}
 """

@@ -17,10 +17,12 @@ from agentshield.exceptions import (
     AgentShieldError,
     ApprovalRequired,
     CanaryLeakError,
+    PolicyError,
     PolicyViolationError,
 )
 from agentshield.policy import Policy, load_policy
 from agentshield.session import (
+    Decision,
     Label,
     Session,
     SessionScope,
@@ -28,7 +30,7 @@ from agentshield.session import (
     Verdict,
     current_session,
 )
-from agentshield.spotlight import canary_instruction, delimit
+from agentshield.spotlight import canary_instruction, contains_marker, delimit
 
 ToolFunction = Callable[..., Any]
 
@@ -101,7 +103,7 @@ class Shield:
         decides what to do with the exception.
         """
         session = current_session()
-        if session is not None and session.canary in text:
+        if session is not None and contains_marker(text, session.canary):
             raise CanaryLeakError("output contains the session's canary marker")
         return text
 
@@ -132,9 +134,12 @@ class Shield:
         Use as a decorator (``@shield.tool("read_file")``) or directly
         (``send = shield.tool("send_email", send)``). The wrapped function is unchanged
         apart from the check before it and the ``record`` after it.
+
+        Raises ``PolicyError`` if the policy has a rule for a parameter ``fn`` does not take.
         """
         if fn is None:
             return lambda function: self.tool(name, function)
+        self._check_parameters(name, fn)
 
         if inspect.iscoroutinefunction(fn):
 
@@ -166,6 +171,20 @@ class Shield:
 
         return wrapper
 
+    def _check_parameters(self, name: str, fn: ToolFunction) -> None:
+        rule = self.policy.tools.get(name)
+        if rule is None or not rule.args:
+            return
+        try:
+            parameters = inspect.signature(fn).parameters
+        except (TypeError, ValueError):
+            raise PolicyError(
+                f"tools.{name}.args: {name!r} has no readable signature, so its arguments "
+                "cannot be checked; wrap it in a function with named parameters"
+            ) from None
+        if not any(p.kind is p.VAR_KEYWORD for p in parameters.values()):
+            rule.check_parameters(name, parameters)
+
     def _spotlight_result(self, call: ToolCall, result: Any, *, blocks: bool = False) -> Any:
         """Delimit text from an ``untrusted`` tool; leave other results alone.
 
@@ -191,10 +210,23 @@ class Shield:
 
     async def _authorize_async(self, call: ToolCall) -> ToolCall:
         """``_authorize`` without blocking the event loop while detectors run."""
-        if not self.engine.detectors:
-            return self._authorize(call)
         # to_thread copies the context, so the current session goes with it.
-        return await asyncio.to_thread(self._authorize, call)
+        threaded = bool(self.engine.detectors)
+        decision = (
+            await asyncio.to_thread(self.engine.check, call)
+            if threaded
+            else self.engine.check(call)
+        )
+        answer: object = False
+        if decision.verdict is Verdict.ASK and self.approval is not None:
+            answer = (
+                await asyncio.to_thread(self.approval, call, decision)
+                if threaded
+                else self.approval(call, decision)
+            )
+            if inspect.isawaitable(answer):
+                answer = await answer
+        return self._enforce(call, decision, answer is True)
 
     async def _record_async(self, call: ToolCall, result: Any) -> None:
         if not self.engine.detectors:
@@ -205,18 +237,31 @@ class Shield:
     def _authorize(self, call: ToolCall) -> ToolCall:
         """Run the engine and any approval handler for one call, or raise."""
         decision = self.engine.check(call)
+        answer: object = False
+        if decision.verdict is Verdict.ASK and self.approval is not None:
+            answer = self.approval(call, decision)
+            if inspect.isawaitable(answer):
+                if inspect.iscoroutine(answer):
+                    answer.close()
+                self.engine.resolve_approval(call, False)
+                raise AgentShieldError(
+                    f"the approval handler is async, but {call.name!r} was called synchronously; "
+                    "use a sync handler or an async tool"
+                )
+        return self._enforce(call, decision, answer is True)
+
+    def _enforce(self, call: ToolCall, decision: Decision, approved: bool) -> ToolCall:
+        """Return ``call`` if it may run, or raise."""
         if decision.verdict is Verdict.DENY:
             raise PolicyViolationError(decision.reason)
-        if decision.verdict is Verdict.ASK:
-            approved = self.approval is not None and self.approval(call, decision)
-            if not self.engine.resolve_approval(call, approved):
-                if self.approval is None:
-                    raise ApprovalRequired(decision.reason)
-                if approved:
-                    raise ApprovalRequired(
-                        f"approved, but the call could not be counted or audited: {decision.reason}"
-                    )
-                raise ApprovalRequired(f"approval denied: {decision.reason}")
+        if decision.verdict is Verdict.ASK and not self.engine.resolve_approval(call, approved):
+            if self.approval is None:
+                raise ApprovalRequired(decision.reason)
+            if approved:
+                raise ApprovalRequired(
+                    f"approved, but the call could not be counted or audited: {decision.reason}"
+                )
+            raise ApprovalRequired(f"approval denied: {decision.reason}")
         return call
 
 
@@ -232,4 +277,13 @@ def _bind_arguments(
         return named
     bound = signature.bind(*args, **kwargs)
     bound.apply_defaults()
-    return dict(bound.arguments)
+    named = dict(bound.arguments)
+    for parameter in signature.parameters.values():
+        if parameter.kind is parameter.VAR_KEYWORD:
+            # A rule names the argument itself, not the ``**kwargs`` that carried it.
+            extra = named.pop(parameter.name)
+            clash = sorted(named.keys() & extra.keys())
+            if clash:
+                raise AgentShieldError(f"argument {clash[0]!r} was passed twice")
+            named.update(extra)
+    return named

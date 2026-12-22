@@ -6,6 +6,34 @@ Versioning: [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ---
 
+## [Unreleased]
+
+### Security
+- Gateway: a server that answered request `1` with the id `"1"` bypassed taint, delimiting and
+  `--lock`, because MCP clients accept both. A response must now match an outstanding request
+  exactly; anything else, including unreadable lines, is dropped. Batched responses are
+  checked too.
+- Gateway: results of `resources/read` and `prompts/get` now add `untrusted` taint.
+- Approvals: only `True` approves. An `async` handler used to approve every call, because its
+  coroutine is truthy. Async handlers are now awaited for async tools and refused for sync ones.
+- Argument rules now see inside lists, mappings, models and `**kwargs`, and deny a value they
+  cannot read.
+- A rule for a parameter the tool does not have is now an error instead of being ignored.
+- `allow_domains` accepts only plain http(s) URLs. `https://evil.example\@docs.example.com`
+  passed the check but was fetched from `evil.example` by `requests`.
+- `deny_glob` and `sensitive_glob` ignore case and see through `.env.` and `.env::$DATA`.
+- The secret scan and the canary check read mapping keys and deep nesting, and the canary check
+  ignores case. Credentials in mapping keys are redacted from the audit log.
+- The README, quickstart and LangChain examples label fetch and search tools `external`: a URL
+  can carry a secret out. **Check your own policy for this.**
+
+### Fixed
+- A signed audit log could not be reopened after a crash before its first checkpoint. The first
+  record is now signed at once.
+- Two writers on one audit file broke its chain. The second one now gets an `AuditError`.
+- The quickstart's `read_file` rule named a parameter its function did not have.
+- Docs: a log cut back to an earlier checkpoint still verifies; this was not stated.
+
 ## [0.3.0] — 2026-10-30
 
 ### Added

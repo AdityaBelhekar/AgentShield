@@ -66,7 +66,7 @@ from agentshield import ApprovalRequired, Shield
 shield = Shield.from_policy({
     "extends": "strict",
     "tools": {
-        "web_fetch":  {"labels": ["untrusted"]},
+        "web_fetch":  {"labels": ["untrusted", "external"]},
         "read_file":  {"labels": ["confidential"]},
         "send_email": {"labels": ["external"]},
     },
@@ -100,6 +100,9 @@ blocked before send_email ran: flow 'untrusted-and-confidential-to-external' mat
 The page is untrusted, the password is confidential and `send_email` is external, so the
 call is answered with `ask`. With no approval handler, `ask` raises and the body never runs.
 Pass `approval=` to put a human in the loop instead.
+
+`web_fetch` is `external` as well as `untrusted`: a URL carries data out, so a fetch after a
+secret has been read is an exfiltration path too.
 
 To see it end to end from a checkout, with no API key:
 
@@ -138,7 +141,7 @@ extends: strict              # default-deny, the lethal-trifecta flow, sane limi
 
 tools:
   web_fetch:
-    labels: [untrusted]
+    labels: [untrusted, external]
     args:
       url: {allow_domains: [docs.example.com]}
   read_file:
@@ -211,7 +214,8 @@ agentshield gateway --policy policy.yaml --lock mcp.lock.json -- python my_serve
 ```
 
 Use that line as the server command in your MCP client. Every `tools/call` is checked; every
-other message passes through byte for byte, on any protocol version. A denied call returns a
+other request passes through unchanged, on any protocol version, and a response that matches
+no request is dropped. A denied call returns a
 tool error and the server never sees it. `--lock` pins each tool's description on first
 sight: a tool rewritten after review is removed from the listing and denied.
 `agentshield draft-policy -- python my_server.py` writes a starting policy.
@@ -276,7 +280,8 @@ but weak second opinion; the policy, not the classifier, is the boundary.
 - **Not a sandbox.** Tool code runs with your process's privileges.
 - **Direct prompt injection** that stays inside allowed flows is not stopped.
 - **The audit log is tamper-evident, not tamper-proof.** Records after the last signed
-  checkpoint can be cut off unnoticed (`audit verify` reports how many), and whoever can
+  checkpoint can be cut off unnoticed (`audit verify` reports how many), so can everything
+  after an earlier checkpoint (it cannot report that), and whoever can
   rewrite the whole file and its header key can forge a chain.
 
 The [threat model](https://github.com/AdityaBelhekar/AgentShield/blob/v0.3.0/docs/threat-model.md)

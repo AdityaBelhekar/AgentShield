@@ -14,6 +14,8 @@ can [draw as a graph](../guide/audit-log.md#flow-graph).
 ## Wrap your tools
 
 Declare every tool. An undeclared tool is denied by default.
+`web_fetch` is `external` as well as `untrusted`: a URL carries data out, so a fetch after a
+secret has been read is an exfiltration path too.
 
 ```python
 from agentshield import ApprovalRequired, Shield
@@ -21,7 +23,7 @@ from agentshield import ApprovalRequired, Shield
 POLICY = {
     "extends": "strict",
     "tools": {
-        "web_fetch": {"labels": ["untrusted"]},
+        "web_fetch": {"labels": ["untrusted", "external"]},
         "read_file": {"labels": ["confidential"]},
         "send_email": {"labels": ["external"]},
     },

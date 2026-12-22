@@ -7,6 +7,8 @@ hashes passed verification.
 from __future__ import annotations
 
 import json
+import subprocess
+import sys
 import threading
 from pathlib import Path
 from typing import Any
@@ -26,7 +28,7 @@ from agentshield import (  # noqa: E402
     ToolCall,
     Verdict,
 )
-from agentshield.audit import GENESIS, record_digest, verify_audit  # noqa: E402
+from agentshield.audit import GENESIS, load_key, record_digest, verify_audit  # noqa: E402
 from agentshield.cli import main  # noqa: E402
 
 ALLOW = Decision(Verdict.ALLOW, "allowed by the policy")
@@ -102,7 +104,7 @@ def test_deleting_a_record_and_rehashing_fails_the_checkpoint(tmp_path: Path) ->
     parsed = [json.loads(line) for line in lines[1:]]
     records = [entry for entry in parsed if entry["type"] == "record"]
     checkpoints = [entry for entry in parsed if entry["type"] == "checkpoint"]
-    assert len(records) == 5 and len(checkpoints) == 1
+    assert len(records) == 5 and len(checkpoints) == 2  # the first record, then close()
 
     del records[1]
     previous = GENESIS
@@ -114,8 +116,8 @@ def test_deleting_a_record_and_rehashing_fails_the_checkpoint(tmp_path: Path) ->
         previous = record["hash"]
 
     # The attacker can even move the checkpoint to the new head; they still cannot sign it.
-    checkpoints[0]["seq"] = len(records) - 1
-    checkpoints[0]["hash"] = records[-1]["hash"]
+    checkpoints[-1]["seq"] = len(records) - 1
+    checkpoints[-1]["hash"] = records[-1]["hash"]
 
     rebuilt = [header] + [json.dumps(entry) for entry in records + checkpoints]
     path.write_text("\n".join(rebuilt) + "\n", encoding="utf-8")
@@ -148,9 +150,9 @@ def test_an_unsigned_tail_is_reported(tmp_path: Path, capsys: pytest.CaptureFixt
     assert log._fh is not None
     log._fh.close()  # a crash: no final checkpoint
 
-    assert verify_audit(path).unsigned_tail == 3
+    assert verify_audit(path).unsigned_tail == 2
     assert main(["audit", "verify", str(path)]) == 0
-    assert "the last 3 record(s) come after the last signed checkpoint" in capsys.readouterr().out
+    assert "the last 2 record(s) come after the last signed checkpoint" in capsys.readouterr().out
 
     closed = tmp_path / "closed.jsonl"
     log = AuditLog(closed, key=Ed25519PrivateKey.generate(), checkpoint_every=5)
@@ -169,7 +171,7 @@ def test_verification_passes_after_50000_records(tmp_path: Path) -> None:
     report = verify_audit(path)
     assert report.valid, report.errors[:3]
     assert report.records == 50_000
-    assert report.checkpoints == 10
+    assert report.checkpoints == 11
 
 
 def test_concurrent_writes_produce_one_valid_chain(tmp_path: Path) -> None:
@@ -202,6 +204,73 @@ def test_concurrent_writes_produce_one_valid_chain(tmp_path: Path) -> None:
     assert report.valid, report.errors
     assert report.records == 200
     assert [record["seq"] for record in read_records(path)] == list(range(200))
+
+
+@pytest.mark.parametrize("records", [0, 1, 3])
+def test_a_signed_log_reopens_after_a_crash(tmp_path: Path, records: int) -> None:
+    path, key = tmp_path / "audit.jsonl", tmp_path / "key.pem"
+    main(["audit", "keygen", "--out", str(key)])
+    # A real crash: the process dies without closing anything.
+    code = (
+        "import os, sys; from agentshield import *; from agentshield.audit import load_key\n"
+        "log = AuditLog(sys.argv[1], key=load_key(sys.argv[2]))\n"
+        f"for i in range({records}): log.write(ToolCall('t'), Decision(Verdict.ALLOW, 'ok'))\n"
+        "os._exit(1)"
+    )
+    subprocess.run([sys.executable, "-c", code, str(path), str(key)], check=False)
+
+    log = AuditLog(path, key=load_key(key))
+    assert log.sequence == records
+    write_records(log, 2)
+    log.close()
+    report = verify_audit(path)
+    assert report.valid and report.records == records + 2 and report.unsigned_tail == 0
+
+
+def test_a_log_reopens_when_the_crash_fell_before_the_first_checkpoint(tmp_path: Path) -> None:
+    path, key = tmp_path / "audit.jsonl", Ed25519PrivateKey.generate()
+    with AuditLog(path, key=key) as log:
+        write_records(log, 1)
+    header, record, _ = path.read_text(encoding="utf-8").splitlines(keepends=True)
+    path.write_text(header + record, encoding="utf-8", newline="\n")
+    assert verify_audit(path).unsigned_tail == 1
+    AuditLog(path, key=key).close()
+    assert verify_audit(path).unsigned_tail == 0
+
+
+def test_stripping_every_checkpoint_is_still_caught(tmp_path: Path) -> None:
+    path, key = tmp_path / "audit.jsonl", Ed25519PrivateKey.generate()
+    with AuditLog(path, key=key) as log:
+        write_records(log, 5)
+    lines = path.read_text(encoding="utf-8").splitlines(keepends=True)
+    path.write_text("".join(x for x in lines if '"checkpoint"' not in x), encoding="utf-8")
+    assert not verify_audit(path).valid
+    with pytest.raises(AuditError, match="no checkpoints"):
+        AuditLog(path, key=key)
+
+
+def test_a_second_writer_is_refused(tmp_path: Path) -> None:
+    path = tmp_path / "audit.jsonl"
+    code = "import sys; from agentshield import AuditLog; AuditLog(sys.argv[1])"
+    with AuditLog(path) as log:
+        write_records(log, 1)
+        with pytest.raises(AuditError, match="has it open"):
+            AuditLog(path)
+        other = subprocess.run(
+            [sys.executable, "-c", code, str(path)], capture_output=True, text=True, check=False
+        )
+        assert "has it open" in other.stderr
+        assert verify_audit(path).valid  # readers are not locked out
+        write_records(log, 1)
+    AuditLog(path).close()
+    assert verify_audit(path).records == 2
+
+
+def test_a_forked_copy_cannot_write(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    with AuditLog(tmp_path / "audit.jsonl") as log:
+        monkeypatch.setattr("agentshield.audit.os.getpid", lambda: -1)
+        with pytest.raises(AuditError, match="fork"):
+            write_records(log, 1)
 
 
 def test_resuming_a_signed_log_needs_the_same_key(tmp_path: Path) -> None:
